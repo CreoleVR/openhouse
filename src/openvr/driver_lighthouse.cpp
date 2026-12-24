@@ -2306,7 +2306,7 @@ class Provider : public IServerTrackedDeviceProvider {
         {"positionSmoothingMs", SettingType::Number}, {"rotationSmoothingMs", SettingType::Number},
         {"predictWithAcceleration", SettingType::Bool}, {"holdCoveredTrackers", SettingType::Bool},
         {"holdCoveredControllers", SettingType::Bool}, {"holdCoveredSeconds", SettingType::Number},
-        {"moveCoveredBody", SettingType::Bool}, {"moveCoveredArms", SettingType::Bool},
+        {"moveCoveredBody", SettingType::Bool}, {"moveCoveredArms", SettingType::Bool}, {"bodySolver", SettingType::Bool},
         {"bodyHeightCm", SettingType::Number}, {"bodyHeightMeasuredCm", SettingType::Number},
         {"hideLostDevices", SettingType::Bool}, {"lostGraceMs", SettingType::Number},
         {"mixedLight", SettingType::Bool}, {"mixedLightControllers", SettingType::Bool},
@@ -3175,6 +3175,8 @@ class Provider : public IServerTrackedDeviceProvider {
     const bool moveBody = flag(f, "moveCoveredBody", flag(f, "moveCoveredLegs", false)), moveArms = flag(f, "moveCoveredArms", false);
     session_->SetHoldCovered(holdCovered, holdControllers, holdSeconds, moveBody, moveArms);
     moveCovered_ = moveBody || moveArms;
+    const bool bodySolver = flag(f, "bodySolver", true);
+    session_->SetBodySolver(bodySolver);
     g_lostGrace = std::clamp(number("lostGraceMs", 0), 0.0, 500.0) / 1000.0;
     g_hideLost = flag(f, "hideLostDevices", true);
     g_experimentalFingers = flag(f, "experimentalIndexFingers", false);
@@ -3183,7 +3185,8 @@ class Provider : public IServerTrackedDeviceProvider {
     applied_ = {{"positionSmoothingMs", position * 1000}, {"rotationSmoothingMs", rotation * 1000},
                 {"predictWithAcceleration", acceleration}, {"holdCoveredTrackers", holdCovered},
                 {"holdCoveredControllers", holdControllers}, {"holdCoveredSeconds", holdSeconds},
-                {"moveCoveredBody", moveBody}, {"moveCoveredArms", moveArms}, {"hideLostDevices", g_hideLost.load()},
+                {"moveCoveredBody", moveBody}, {"moveCoveredArms", moveArms}, {"bodySolver", bodySolver},
+                {"hideLostDevices", g_hideLost.load()},
                 {"lostGraceMs", g_lostGrace * 1000}, {"useSteamVRRooms", flag(f, "useSteamVRRooms", true)},
                 {"showRepeatersInSteamVR", flag(f, "showRepeatersInSteamVR", true)},
                 {"ignoreUpdates", flag(f, "ignoreUpdates", false)},
