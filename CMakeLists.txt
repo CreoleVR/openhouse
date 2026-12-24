@@ -218,6 +218,7 @@ endif()
 
 # ---- liblh: the session runtime (shared room map, devices, input) -------------
 add_library(lh_runtime OBJECT
+  src/body/inertial.cpp
   src/runtime/mixed_light.cpp
   src/runtime/room_map.cpp
   src/runtime/index_input.cpp
@@ -621,7 +622,7 @@ if(LH_BUILD_TESTS)
     add_test(NAME openvr_driver COMMAND lh_openvr_host_test $<TARGET_FILE:driver_lighthouse>
       ${CMAKE_SOURCE_DIR}/tests/data/captures/session-20261016-142931Z-147083/input.lhraw 14)
   endif()
-  add_executable(lh_runtime_tests tests/runtime/test_runtime.cpp)
+  add_executable(lh_runtime_tests tests/runtime/test_runtime.cpp tests/runtime/test_dark_track.cpp)
   target_include_directories(lh_runtime_tests PRIVATE src tests)
   target_compile_definitions(lh_runtime_tests PRIVATE LH_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   if(LH_BUILD_USB)
