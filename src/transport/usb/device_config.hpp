@@ -22,7 +22,7 @@ enum class CachedConfig {
   Saved,    // no copy yet: the device's config was saved (detail: the file)
   Same,     // the copy holds the same config (formatting aside)
   Differs,  // the copy differed or wasn't JSON: updated (detail: the top-level keys that differed, the backup)
-  Skipped,  // nothing done (detail: why): no SteamVR folder, not an LHR serial, not this device's config, done earlier
+  Skipped,  // nothing done (detail: why): no Steam config folder, not an LHR serial, not this device's config, done earlier
   Failed,   // reading or writing failed (detail: the error)
 };
 struct CachedConfigResult {

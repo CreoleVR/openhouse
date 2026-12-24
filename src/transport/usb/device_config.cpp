@@ -120,7 +120,8 @@ CachedConfigResult KeepSteamConfig(const std::string& dir, const std::string& se
   const auto result = [](CachedConfig state, std::string detail = {}) { return CachedConfigResult{state, std::move(detail)}; };
   try {
     std::error_code ec;
-    if (dir.empty() || !fs::is_directory(platform::FsPath(dir), ec)) return result(CachedConfig::Skipped, "no SteamVR config folder");
+    // The lighthouse folder in Steam's config folder only comes once SteamVR's own driver has run.
+    if (dir.empty() || !fs::is_directory(platform::FsPath(dir).parent_path(), ec)) return result(CachedConfig::Skipped, "no Steam config folder");
     // The cache is keyed by the radio serial (LHR-xxxxxxxx), as LoadSteamConfig reads it; nothing else
     // becomes a path.
     if (!IsLhrSerial(serial)) return result(CachedConfig::Skipped, "not an LHR serial");

@@ -201,9 +201,17 @@ TEST(SteamConfigCache, NothingIsWrittenForAConfigThatIsNotThatDevices) {
   EXPECT_TRUE(std::filesystem::is_empty(dir.path));
 }
 
+// SteamVR's own driver never ran here: Steam's config folder has no lighthouse folder yet.
+TEST(SteamConfigCache, FreshSteamVRGetsTheFolder) {
+  TempDir dir;
+  const std::string lighthouse = (dir.path / "lighthouse").string();
+  EXPECT_EQ(lh::usb::KeepSteamConfig(lighthouse, "LHR-0A1B2C3D", kConfig).state, lh::usb::CachedConfig::Saved);
+  EXPECT_EQ(lh::usb::UsbTransport::LoadSteamConfig(lighthouse, "LHR-0A1B2C3D"), kConfig);
+}
+
 TEST(SteamConfigCache, NoSteamFolderNoWrite) {
   TempDir dir;
-  const std::string missing = (dir.path / "no-steam").string();
+  const std::string missing = (dir.path / "config" / "lighthouse").string();
   EXPECT_EQ(lh::usb::KeepSteamConfig(missing, "LHR-0A1B2C3D", kConfig).state, lh::usb::CachedConfig::Skipped);
   EXPECT_EQ(lh::usb::KeepSteamConfig("", "LHR-0A1B2C3D", kConfig).state, lh::usb::CachedConfig::Skipped);
   EXPECT_FALSE(std::filesystem::exists(missing));
