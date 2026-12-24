@@ -164,6 +164,7 @@ void DeviceTracker::EndHoldDark(const std::string& why) {
   Log(text);
   darkPose_.reset();
   coveredImu_.reset();
+  dark_.reset();
   // Rest found while holding mustn't pin the held pose once light is back.
   still_ = false;
   quietSince_.reset();
@@ -174,6 +175,7 @@ void DeviceTracker::EndHoldDark(const std::string& why) {
 void DeviceTracker::StartHoldDark(const char* kind) {
   if (!holdDark_ || darkPose_ || imuDisabled_ || !output_.valid || !carry_) return;
   darkPose_ = darkStart_ = output_.worldFromImu;
+  if (!dark_ && imuCalibration_) dark_.emplace(Now(), output_.worldFromImu, std::nullopt, *imuCalibration_);  // it flew off, without coasting
   heldMovedBySession_ = false;
   darkSince_ = Now();
   darkTurn_ = darkRested_ = darkAccelSq_ = 0;
@@ -232,6 +234,8 @@ void DeviceTracker::OnImu(const ImuSample& sample) {
   if (latestImu_ && sample.time < *latestImu_) return;
   const double dt = sample.time - latestImu_.value_or(sample.time);
   latestImu_ = sample.time;
+  latestSample_ = sample;
+  if (dark_) dark_->Step(sample);
   const Eigen::Vector3d gyro(sample.gyro[0], sample.gyro[1], sample.gyro[2]);
   if (darkPose_) {
     if (!darkRate_) darkRate_ = gyro - darkBias_;
@@ -733,6 +737,7 @@ std::vector<std::shared_ptr<const Keyframe>> DeviceTracker::TakeKeyframes() {
 }
 
 void DeviceTracker::OnAcquired() {
+  ++found_;
   acquiredAt_ = Now();
   if (firstTrackedAt_ <= 0) firstTrackedAt_ = Now();
   if (carry_ && !carry_->CalibrationHealthy()) {
@@ -1339,6 +1344,7 @@ void DeviceTracker::UpdateOutput() {
     out.angularVelocity.setZero();
     out.acceleration.setZero();
     coastAnchor_.reset();
+    dark_.reset();
     output_ = out;
     return;
   }
@@ -1352,6 +1358,7 @@ void DeviceTracker::UpdateOutput() {
   // not darkness yet.
   if (dark > std::max(kCoastAfter, 1.25 * sweepInterval_)) {
     if (!coastAnchor_) coastAnchor_ = CoastAnchor{outP, raw.velocity, raw.deviceTime};
+    if (!dark_ && imuCalibration_) dark_.emplace(raw.deviceTime, Eigen::Translation3d(outP) * outQ, raw.velocity, *imuCalibration_);
     const double t = std::max(0.0, raw.deviceTime - coastAnchor_->time);
     const double decay = std::exp(-t / kCoastTau);
     outP = coastAnchor_->position + coastAnchor_->velocity * kCoastTau * (1 - decay);
@@ -1360,6 +1367,8 @@ void DeviceTracker::UpdateOutput() {
     offsetP_ = outP - p;  // so light coming back glides from here
   } else {
     coastAnchor_.reset();
+    dark_.reset();
+    imuCalibration_ = ImuCalibration::From(filter_->Filter().x, room_->Base(raw.primary)->worldFromBase.rotation());
   }
   out.worldFromImu.translation() = outP;
   out.worldFromImu.linear() = outQ.toRotationMatrix();
@@ -1382,6 +1391,45 @@ void DeviceTracker::UpdateOutput() {
     coveredImu_ = std::make_unique<CoveredImu>();
     coveredImu_->Begin(st);
   }
+}
+
+std::optional<body::BodyIn> DeviceTracker::ForBody() const {
+  if (!output_.valid || !imuCalibration_ || imuDisabled_) return std::nullopt;
+  body::BodyIn in;
+  in.worldFromImu = {Eigen::Quaterniond(output_.worldFromImu.rotation()), output_.worldFromImu.translation()};
+  in.rate = imuCalibration_->Rate(latestSample_);
+  in.force = imuCalibration_->Force(latestSample_);
+  in.lightAge = filter_->Bootstrapped() ? std::min(Now() - filter_->LastOpticalTime(), Now() - lastOpticalTaken_) : 1e3;
+  in.found = found_;
+  if (dark_) {
+    in.worldFromImu.t = dark_->Position();
+    in.velocity = dark_->Velocity();
+    in.covariance = dark_->Covariance();
+    in.lightAge = std::max(in.lightAge, 0.11);  // dark to the solver too, though the light may be late
+    return in;
+  }
+  in.velocity = output_.velocity;
+  // A pose found a moment ago can still be centimetres off: not one to learn the body from.
+  const double position = output_.updates > 100 ? 0.002 : 0.02;
+  in.covariance.setZero();
+  in.covariance.diagonal() << Eigen::Vector3d::Constant(position * position), Eigen::Vector3d::Constant(0.03 * 0.03);
+  return in;
+}
+
+void DeviceTracker::PlaceDark(const Eigen::Vector3d& answer, const Eigen::Vector3d& velocity) {
+  if (!dark_) return;
+  const Eigen::Vector3d position = dark_->Show(output_.deviceTime, answer, velocity, smoothPosition_);
+  if (darkPose_) {
+    slideFrom_.reset();
+    heldMovedBySession_ = true;
+    restLength_ = 0;
+    darkPose_->translation() = position;
+    darkOffset_.setZero();
+  } else {
+    offsetP_ = position - lastRaw_.worldFromImu.translation();
+  }
+  output_.worldFromImu.translation() = position;
+  output_.velocity = velocity;
 }
 
 TrackerOutput DeviceTracker::Output() const {

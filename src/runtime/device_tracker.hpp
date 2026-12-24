@@ -25,7 +25,9 @@
 #include <string>
 #include <vector>
 
+#include "body/body.hpp"
 #include "runtime/covered_imu.hpp"
+#include "runtime/dark_track.hpp"
 #include "lh/session.hpp"
 #include "room_map.hpp"
 #include "room_solver.hpp"
@@ -104,6 +106,12 @@ class DeviceTracker {
     darkPose_->translation() = p;
     output_.worldFromImu.translation() = p + darkOffset_;  // the output holds darkPose_ while covered
   }
+  // After Process(): what the body solver is told (all but the role), as of the output's time. Its position is the light's,
+  // and the IMU's alone in the dark. Nothing without a pose.
+  std::optional<body::BodyIn> ForBody() const;
+  // The solver's answer, for a device in the dark (coasting or held). Light coming back glides from here.
+  void PlaceDark(const Eigen::Vector3d& position, const Eigen::Vector3d& velocity);
+  bool Dark() const { return dark_.has_value(); }
   void SetSmoothing(double position, double rotation) {
     smoothPosition_ = std::max(0.0, position);
     smoothRotation_ = std::max(0.0, rotation);
@@ -299,6 +307,11 @@ class DeviceTracker {
   Eigen::Quaterniond offsetQ_ = Eigen::Quaterniond::Identity();
   struct CoastAnchor { Eigen::Vector3d position, velocity; double time; };
   std::optional<CoastAnchor> coastAnchor_;
+  // For the body solver: the IMU's own track since the light went, its calibration while there was light, its last sample.
+  std::optional<DarkTrack> dark_;
+  std::optional<ImuCalibration> imuCalibration_;
+  ImuSample latestSample_{};
+  uint64_t found_ = 0;  // acquisitions so far
   // When the filter last took light, in IMU time (Now()). Not the light's own time: LH2
   // frames reach the filter ~50-100 ms after their sweep (a revolution closes on the
   // next beam word, then frames are held to merge channels), which read as darkness.

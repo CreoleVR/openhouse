@@ -349,6 +349,9 @@ class Session {
   virtual void SetHoldCovered(bool trackers, bool controllers, double seconds, bool body, bool arms) {
     (void)trackers; (void)controllers; (void)seconds; (void)body; (void)arms;
   }
+  // How SetHoldCovered's body and arms place a covered device. On: from the headset and every device that has light, by
+  // what was learned of the wearer (src/body/body.hpp). Off: it swings around the joint above it.
+  virtual void SetBodySolver(bool on) { (void)on; }
   // Serial -> body role (tracker_roles.json), for SetHoldCovered's
   // body and arms. A controller with none set is its left or right hand.
   virtual void SetBodyRoles(const std::map<std::string, BodyRole>& roles) { (void)roles; }

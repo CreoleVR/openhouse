@@ -21,6 +21,7 @@
 #include <sstream>
 #include <thread>
 
+#include "body/body.hpp"
 #include "common/doorman_channel_settings.hpp"
 #include "device_role.hpp"
 #include "device_tracker.hpp"
@@ -473,7 +474,15 @@ class SessionImpl final : public Session, public InputSinkBase {
   void SetHostHead(const std::optional<Pose>& worldFromHead) override {
     std::lock_guard lock(mutex_);
     hostHead_ = worldFromHead ? std::optional(IsometryFromPose(*worldFromHead)) : std::nullopt;
+    if (options_.replayPath.empty() && running_) now_ = std::max(now_, SteadyNow());
+    if (hostHead_) body_.Head(now_, BodyPose(*hostHead_));
   }
+  void SetBodySolver(bool on) override {
+    std::lock_guard lock(mutex_);
+    bodySolver_ = on;
+  }
+  static body::Pose BodyPose(const Eigen::Isometry3d& t) { return {Eigen::Quaterniond(t.rotation()), t.translation()}; }
+  void PlaceWithBody(Device& d);
   void SetBodyHeight(double metres) override {
     std::lock_guard lock(mutex_);
     bodyScale_ = metres > 0 ? metres / 1.75 : 1;
@@ -600,6 +609,8 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::map<std::string, BodyRole> bodyRoles_;  // SetBodyRoles
   double bodyScale_ = 1;  // SetBodyHeight, against 1.75 m
   std::optional<Eigen::Isometry3d> hostHead_;  // SetHostHead: a headset that isn't ours
+  body::BodySolver body_;
+  bool bodySolver_ = false;  // SetBodySolver
   // CalibrateBody: the legs measured standing (foot serial -> leg) against legsWaist_'s tracker
   std::map<std::string, CalibratedLeg> legs_;
   std::string legsWaist_, legsReason_;
@@ -1465,7 +1476,7 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
     auto& h = options_.replayHostHead;
     while (replayHeadAt_ + 1 < h.size() && h[replayHeadAt_ + 1].first <= now_) ++replayHeadAt_;
     const auto& [t, pose] = h[replayHeadAt_];
-    if (t <= now_ && now_ - t < 0.5) hostHead_ = IsometryFromPose(pose);
+    if (t <= now_ && now_ - t < 0.5) hostHead_ = IsometryFromPose(pose), body_.Head(t, BodyPose(*hostHead_));
     else hostHead_.reset();
   }
   for (const double at : options_.replayCalibrateBody)
@@ -1475,7 +1486,8 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
       calibrateAskedAt_ = now_;
     }
   UpdateBodyCalibration();
-  MoveCoveredBody(d);
+  if (bodySolver_ && (moveCoveredBody_ || moveCoveredArms_)) PlaceWithBody(d);
+  else MoveCoveredBody(d);
   ShareMultiLayout(id, d);
   TakeKeyframes(d);
   TakeContradictions(id, d);
@@ -1487,6 +1499,25 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
     d.lastState = out.state;
   }
   MaybeSave();
+}
+
+// With light the body solver learns from this device, in the dark it says where the device is.
+void SessionImpl::PlaceWithBody(Device& d) {
+  const auto out = d.tracker->Output();
+  if (d.info.role == DeviceRole::Hmd) {
+    if (out.valid) body_.Head(HostTime(d, out.deviceTime), BodyPose(out.worldFromImu * d.imuFromHead));
+    return;
+  }
+  BodyRole role = BodyRole::None;
+  if (const auto it = bodyRoles_.find(d.info.serial); it != bodyRoles_.end()) role = it->second;
+  else if (d.info.controllerRole == "left_hand") role = BodyRole::LeftHand;
+  else if (d.info.controllerRole == "right_hand") role = BodyRole::RightHand;
+  auto in = d.tracker->ForBody();
+  if (role == BodyRole::None || !in) return body_.Forget(d.info.serial);
+  in->role = role;
+  const body::BodyOut answer = body_.Step(d.info.serial, HostTime(d, out.deviceTime), *in);
+  if (d.tracker->Dark() && answer.placed && (ArmRole(role) ? moveCoveredArms_ : moveCoveredBody_))
+    d.tracker->PlaceDark(answer.position, answer.velocity);
 }
 
 // A covered device swings around the joint above it (CoveredPivotChoice): its pivot is picked up when the hold
