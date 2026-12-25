@@ -707,6 +707,31 @@ static int cmd_repeater_mode(uint8_t v, uint8_t *enabled)
   if (enabled) *enabled = d[0];
   return st;
 }
+static void set_sync_off(uint8_t off)
+{
+  uint8_t in[64] = { 0x44, 1, 1, off }, d[61] = { 0 }, st = 0;
+  CHECK(link_cmd(in, d, &st) == 1 && !st && d[38] == off, "0x44 switches sync %s", off ? "off" : "on");
+  if (pairs_dirty) { pairs_dirty = 0; pairs_save(); }       /* as link_poll does */
+  link_flush();
+  memset(&plist, 0, sizeof plist); memset(&pairs, 0, sizeof pairs);
+  pairs_load();                                             /* a replug */
+}
+static void test_kept_sync_switch(void)
+{
+  void *page = malloc(4096);
+  if (!page) abort();
+  memset(page, 0xFF, 4096);
+  test_pair_page = (uintptr_t)page; stub_nvmc.READY = 1;
+  pairs_load();
+  CHECK(!(pairs.r.flags & ROLE_F_NO_SYNC), "a new dongle: in step with others");
+  set_sync_off(1);
+  CHECK(pairs.r.flags & ROLE_F_NO_SYNC, "after a replug: sync still off");
+  set_sync_off(0);
+  CHECK(!(pairs.r.flags & ROLE_F_NO_SYNC), "switched back: kept too");
+  stub_nvmc.READY = 0; test_pair_page = 0; free(page);
+  list_reset();
+}
+
 static void test_repeater_mode(void)
 {
   memset(&pairs.r, 0, sizeof pairs.r); pairs.r.rmagic = ROLE_MAGIC;
@@ -2515,6 +2540,7 @@ int main(int argc, char **argv)
   radio_step = NULL; run_radio_clock = 0;
   test_current_join_lag();
   run_radio_clock = 1; test_sync_storm(0); run_radio_clock = 0; radio_step = NULL;
+  test_kept_sync_switch();
   test_torn_save();                                         /* last: it leaves a list behind */
   printf("hop_test: %d checks, %d failed\n", checks, fails);
   return fails != 0;

@@ -74,6 +74,7 @@ typedef struct {
 #define ROLE_F_LAT_MASK  0x0Cu
 #define ROLE_F_LED_ALWAYS 0x10u              /* keep LED always on (cmd 0x4D): disables 60 s auto-dim */
 #define ROLE_F_COMPAT 0x20u                  /* compatibility mode (cmd 0x4E): COMPAT_SLOTS slots, 2 USB interfaces */
+#define ROLE_F_NO_SYNC 0x40u                 /* never in step with other dongles (cmd 0x44): no listening for them */
 typedef struct {
   uint32_t magic, used; uint8_t id[DML_SLOTS][8]; uint32_t names_magic; char name[DML_SLOTS][64];
   uint32_t radios_magic; uint32_t radio[DML_SLOTS];
@@ -185,7 +186,7 @@ static void pairs_load(void)
     if (listed) pairs_dirty = 1;                            /* (an unlisted page is saved below) */
   }
   kx_issued = plist.kx_reserved;                            /* (epochs reserved before a reset are skipped) */
-  r->flags &= ROLE_F_NO_AUTO | ROLE_F_DEFAULTED | ROLE_F_LAT_MASK | ROLE_F_LED_ALWAYS | ROLE_F_COMPAT;
+  r->flags &= ROLE_F_NO_AUTO | ROLE_F_DEFAULTED | ROLE_F_LAT_MASK | ROLE_F_LED_ALWAYS | ROLE_F_COMPAT | ROLE_F_NO_SYNC;
   slots_live = (r->flags & ROLE_F_COMPAT) && COMPAT_SLOTS < SLOTS_ON ? COMPAT_SLOTS : SLOTS_ON;
   role_defaults(BOARD_NEKO_RADIO);
   /* a repeater without a main (main_base 0) picks one itself */
@@ -1333,7 +1334,7 @@ static GRP_M uint8_t sy_next_slot8, sy_next_n;
 /* Repeaters in step too: every cycle has the same room for NEEDs and SREPs (the most any of them needs), between
    the slots and the join window. A repeater follows its main, so it's in step with all of them. */
 static GRP_M uint8_t sy_r8, sy_next_r8, sy_need_r8;
-static GRP_M uint8_t sy_off;                   /* cmd 0x44 [1][1]: never in step (RAM only, for tests) */   /* leader: the shared cycle its next beacon announces */
+static GRP_M uint8_t sy_off;                   /* cmd 0x44 [1][1]: never in step (ROLE_F_NO_SYNC) */   /* leader: the shared cycle its next beacon announces */
 static uint32_t sy_period(void) { return (uint32_t)(sy_n ? sy_n : 1) * sy_slot8 * 8u + sy_r8 * 8u + 700u; }
 /* More devices of its own than the shared count (sy_n): a follower that just took a leader's tuple (the leader learns
    its count only from its JOIN), or a leader that gained one until its next count-0 beacon. Its POLLs then ran past
@@ -2606,7 +2607,7 @@ void link_init(void)
   NVIC_SetPriority(RADIO_IRQn, 1);                          /* above USBD (2), below SysTick (0) */
   NVIC_ClearPendingIRQ(RADIO_IRQn); NVIC_EnableIRQ(RADIO_IRQn);   /* a main never sets INTEN: no interrupts */
   NRF_PPI->CHENSET = 1u << PPI_ADDR | 1u << PPI_TXRDY | 1u << PPI_ENDCNT;
-  pairs_load(); sat_on = pairs.r.sat_mask;
+  pairs_load(); sat_on = pairs.r.sat_mask; sy_off = (pairs.r.flags & ROLE_F_NO_SYNC) != 0;
   for (int i = 0; i < DML_SLOTS; i++) { sl[i].last_seq = 7; sl[i].dseq = 0; sl[i].lat_state = 0xFF; sl[i].tst_state = 0xFF; sl[i].tst_mask = 0xFF; }
 }
 
@@ -3324,12 +3325,16 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     rc_sid = in[2]; rc_len = in[3]; memcpy(rc_buf, in + 4, rc_len); rc_seq++; rr_len = 0; rc_state = 1;
     d[0] = rc_state; d[1] = rc_seq;
     return 1;
-  /* in step with other dongles (fw 0x0035+): [1][1 off / 0 on] switches it (RAM only, tests), else reads: [mode 0 alone/1 leading/2 following][rank][cycle of 8]
+  /* in step with other dongles (fw 0x0035+): [1][1 off / 0 on] switches it (kept in flash from 0x005E, RAM only before), else reads: [mode 0 alone/1 leading/2 following][rank][cycle of 8]
      [slot / 8 us][slot count][error us s16][corrections u32][times it lost its leader u32][leader's base u32]
      [its beacon's lag us][dongles heard][windows u32 @21][leader heard u32 @25][restarts u32 @29][reserve / 8 us @33]
-     [cycles polled short, more devices than the shared count u32 @34] */
+     [cycles polled short, more devices than the shared count u32 @34][switched off @38 (0x005E+)] */
   case 0x44: {
-    if (in[2] == 1) { sy_off = in[3] ? 1 : 0; if (sy_off) sy_mode = SY_ALONE; }
+    if (in[2] == 1) {
+      sy_off = in[3] ? 1 : 0; if (sy_off) sy_mode = SY_ALONE;
+      const uint8_t f = sy_off ? (uint8_t)(pairs.r.flags | ROLE_F_NO_SYNC) : (uint8_t)(pairs.r.flags & ~ROLE_F_NO_SYNC);
+      if (f != pairs.r.flags) { pairs.r.flags = f; pairs_dirty = 1; }
+    }
     d[0] = sy_mode; d[1] = sy_rank; d[2] = sy_cnt; d[3] = sy_slot8; d[4] = sy_n;
     const int16_t e = (int16_t)(sy_err > 32767 ? 32767 : sy_err < -32768 ? -32768 : sy_err);
     memcpy(d + 5, &e, 2); put32(d + 7, sy_hits); put32(d + 11, sy_lost); put32(d + 15, sy_root); d[19] = sy_d;
@@ -3338,6 +3343,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     d[20] = (uint8_t)live;
     put32(d + 21, sy_win); put32(d + 25, sy_win_ok); put32(d + 29, sy_behind); d[33] = sy_r8;
     put32(d + 34, sy_trims);                                /* cycles that polled only sy_n of its devices */
+    d[38] = sy_off;
     return 1;
   }
   /* repeater mode: [0 disable / 1 enable / 0xFF read] -> [enabled]. Disabled: never a repeater, on its own or
