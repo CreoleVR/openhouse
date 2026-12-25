@@ -495,6 +495,7 @@ static uint8_t pkt_tx[2 + DML_MAXLEN], pkt_rx[2 + DML_MAXLEN];
 static uint32_t period_us = 2000, slot_us = 1450;
 #define PERIOD_MAX_US (255u * 50u)              /* what POLL p[6] / JOIN p[18] can say */
 static sizing_t sizing;                    /* answer size by saturation (sizing.h) */
+static uint32_t hop_us = 2000;             /* the average cycle: what POLLs and JOINs say the period is */
 static int plan_n;                         /* devices in this cycle's plan */
 static uint32_t sizing_ms;
 static uint8_t max_resp = DML_MAXLEN;
@@ -835,7 +836,7 @@ static int poll_build(slot_t *s, uint8_t *b, uint8_t i, uint8_t ch, int down_max
   p[0] = DML_POLL; p[1] = i;
   p[2] = (uint8_t)((s->last_seq & DML_F_SEQ_MASK) | (s->dseq ? DML_F_DSEQ : 0) | (s->held ? DML_F_SACK : 0));
   p[3] = cycle; p[4] = (uint8_t)next_mask; p[5] = (uint8_t)(next_mask >> 8);
-  p[6] = (uint8_t)(period_us >= PERIOD_MAX_US ? 255 : period_us / 50); p[7] = max_resp;
+  p[6] = (uint8_t)(hop_us >= PERIOD_MAX_US ? 255 : hop_us / 50); p[7] = max_resp;
   /* Link keys: a device that has a key takes only tagged downlink (and the exchange's frames without). Right after
      a join, what needs a tag waits for its 'N' (radios without link keys never send one); everything else goes
      at once, so feature reports and commands are never held up. */
@@ -948,7 +949,7 @@ static void answer_state(slot_t *s, uint8_t i, const uint8_t *r, uint8_t rd)
   s->g_t[1] = s->g_t[0]; s->g_cyc[1] = s->g_cyc[0]; s->g_mask[1] = s->g_mask[0];
   s->g_per[1] = s->g_have ? s->g_per[0] : 0;               /* 0: no earlier record */
   s->g_t[0] = s->poll_t; s->g_cyc[0] = cycle; s->g_mask[0] = next_mask;
-  s->g_per[0] = (uint16_t)(period_us / 50 * 50); s->g_have = 1;   /* what the device keeps of p[6] */
+  s->g_per[0] = (uint16_t)(hop_us / 50 * 50); s->g_have = 1;   /* what the device keeps of p[6] */
   s->g_miss = 0;
   if (i == guest_slot) guest_answered = 1;
   if (pend_ent >= 0 && i == pend_slot) {                   /* the spare answered: the slot is its own now */
@@ -1538,7 +1539,7 @@ static void join_beacon(int timed)
     }
   }
   else { memset(p + 6, 0, 8); p[14] = 0xFF; }
-  p[15] = (uint8_t)next_mask; p[16] = (uint8_t)(next_mask >> 8); p[17] = cycle; p[18] = (uint8_t)(period_us >= PERIOD_MAX_US ? 255 : period_us / 50);
+  p[15] = (uint8_t)next_mask; p[16] = (uint8_t)(next_mask >> 8); p[17] = cycle; p[18] = (uint8_t)(hop_us >= PERIOD_MAX_US ? 255 : hop_us / 50);
   uint32_t since = 0, slot_start = 0;
   if (p[14] < DML_SLOTS) {                                  /* the assigned slot's place in this cycle */
     uint32_t at = 0;
@@ -2991,6 +2992,17 @@ void link_poll(void)
   if (!hw || !n) wait_until(t_c);                           /* mode 3: the compare starts the first POLL */
   if (hx_usb_cost > 40) hx_usb_cost -= (hx_usb_cost - 40 + 15) / 16;   /* decays back toward 40 us */
   hop_cycle_start();
+  /* A device that misses POLLs hops on by the period it was last told: the average cycle, not this one's length, or a
+     few misses in a row take it off the dongle's channel. Worked out, not measured: ghost-follow needs the value the
+     device was told last, so it can't change from cycle to cycle. */
+  hop_us = period_us;
+  if (!sync && !sat && !test_join_always) {
+    uint32_t slots = 0;
+    for (int i = 0; i < DML_SLOTS; i++) if ((plan >> i) & 1) slots += slot_len[i];
+    const uint32_t plain = slots + JOIN_TAIL_US < MIN_CYCLE_US ? MIN_CYCLE_US : slots + JOIN_TAIL_US;
+    const uint32_t join_len = slots + 700u < MIN_CYCLE_US ? MIN_CYCLE_US : slots + 700u;
+    hop_us = plain + (join_len - plain) * plain / 20000u + 25u;   /* a join window every 20 ms; to the nearest 50 us */
+  }
   int k = 0;
   uint32_t missed = 0, off = 0;
   for (uint8_t i = 0; i < DML_SLOTS; i++) {

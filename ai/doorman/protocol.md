@@ -440,6 +440,12 @@ seqs as `[seq][n][bytes]`; the repeater runs it in its main loop (only 0x01 and 
 answers in an SREP record `[0x7E][n+1][seq][reply]`. Used for wireless repeater updates; a repeater also on USB is
 updated over USB.
 
+## The period POLLs say (dongle 0x005E)
+
+* **p[6] / JOIN p[18] say the average cycle.** A device that misses POLLs hops on by it. It was the length of the cycle
+  it was sent in (600 us more with a join window), which took the device off the dongle's channel after a few misses in
+  a row. In step and with repeaters every cycle has the same length.
+
 ## Low latency (dongle 0x0051, radios 0x6A000035 / 0x0A000028)
 
 Air `0xF0 'Q' [0 off / 1 on / other: just ask]` -> `[state]`. The dongle sends it alongside the late-answers switch,
