@@ -108,6 +108,8 @@ static uint8_t slots_live = SLOTS_ON;
 static int8_t slot_ent[DML_SLOTS];     /* the list entry bound to each slot, -1 none */
 static uint8_t tst_dcdc[DML_SLOTS];    /* per slot, cmd 0x4C: 0 the testing switch, 1 converter off, 2 on (RAM only; kept
                                           through a rejoin, moved with its device, cleared when another device takes the slot) */
+static uint16_t controllers;           /* slots whose device sent a controller's input (deliver): kept through a rejoin,
+                                          cleared when the slot's device changes */
 static uint32_t ent_else_ms[PAIR_LIST_MAX];   /* another dongle was heard taking this device (0: never) */
 static void view_push(void);
 static uint32_t kx_issued;             /* epochs handed out (<= plist.kx_reserved) */
@@ -282,6 +284,7 @@ typedef struct {
   uint32_t polls, resp_ok, crc_err, timeouts, dup, frames_up, bytes_up, drops, down_frames, down_resends;
   uint32_t rssi_d16, rssi_t16, t_missed, t_crc;
   uint8_t last_missed, last_crc, have_tel;
+  uint16_t left_out;                    /* cycles that left it out on purpose, which its radio counts as missed POLLs */
   uint8_t dup_run;                      /* consecutive out-of-order answers (a stalled uplink) */
   uint8_t check;                        /* its radio adds the codec CRC-8 (JREQ DML_JF_CHECK) */
   uint8_t batch;                        /* its radio sends batches (JREQ DML_JF_BATCH) */
@@ -370,7 +373,7 @@ static void ent_forget(int e)
 {
   const uint8_t k = plist.e[e].slot;
   memset(&plist.e[e], 0, sizeof plist.e[e]); plist.e[e].slot = 0xFF; plist.ep_hi[e] = 0; ent_else_ms[e] = 0;
-  if (k < DML_SLOTS && slot_ent[k] == e) { slot_ent[k] = -1; tst_dcdc[k] = 0; view_slot(k); }
+  if (k < DML_SLOTS && slot_ent[k] == e) { slot_ent[k] = -1; tst_dcdc[k] = 0; controllers &= ~(1u << k); view_slot(k); }
 }
 /* Entry e takes slot k; whoever had k stays on the list without a slot. */
 static void bind(int e, int k)
@@ -380,8 +383,8 @@ static void bind(int e, int k)
   if (old >= 0) plist.e[old].slot = 0xFF;
   const uint8_t was = plist.e[e].slot;
   uint8_t dc = 0;                                          /* its own converter setting goes with it */
-  if (was < DML_SLOTS && slot_ent[was] == e) { slot_ent[was] = -1; dc = tst_dcdc[was]; tst_dcdc[was] = 0; view_slot(was); }
-  plist.e[e].slot = (uint8_t)k; slot_ent[k] = (int8_t)e; tst_dcdc[k] = dc;
+  if (was < DML_SLOTS && slot_ent[was] == e) { slot_ent[was] = -1; dc = tst_dcdc[was]; tst_dcdc[was] = 0; controllers &= ~(1u << was); view_slot(was); }
+  plist.e[e].slot = (uint8_t)k; slot_ent[k] = (int8_t)e; tst_dcdc[k] = dc; controllers &= ~(1u << k);
   view_slot(k);
 }
 /* Changes made to the slot view (the host's commands, a radio's version, a test) onto the list. */
@@ -496,6 +499,10 @@ static uint32_t period_us = 2000, slot_us = 1450;
 #define PERIOD_MAX_US (255u * 50u)              /* what POLL p[6] / JOIN p[18] can say */
 static sizing_t sizing;                    /* answer size by saturation (sizing.h) */
 static uint32_t hop_us = 2000;             /* the average cycle: what POLLs and JOINs say the period is */
+static uint8_t prio_on;                    /* the last cycle was planned that way */
+static uint32_t prio_wait_ms;              /* ms_ticks until which it isn't: the others couldn't send everything */
+#define PRIO_MIN_N   4                     /* fewer devices: the cycle is about MIN_CYCLE_US already */
+#define PRIO_WAIT_MS 60000u
 static int plan_n;                         /* devices in this cycle's plan */
 static uint32_t sizing_ms;
 static uint8_t max_resp = DML_MAXLEN;
@@ -580,6 +587,8 @@ static void deliver(slot_t *s, const uint8_t *f, int gl)
 {
   if (s - sl == guest_slot) return;                         /* a spare connected only to be turned off */
   if (f[0] == 'H' && gl <= 16) { memset(s->ident, 0, 16); memcpy(s->ident, f, gl); }
+  /* Index input, sent about once a second even at rest. Wands' and trackers' 'n' is a counter without the 0xA1 record. */
+  if (f[0] == 'n' && gl > 13 && f[13] == 0xA1) controllers |= 1u << (s - sl);
   if (f[0] == 0xF0 && f[1] == 'X' && gl >= 6) {            /* its radio's version: kept for when it's off */
     const int k = (int)(s - sl);
     const uint32_t v = (uint32_t)f[2] | (uint32_t)f[3] << 8 | (uint32_t)f[4] << 16 | (uint32_t)f[5] << 24;
@@ -965,7 +974,10 @@ static void answer_state(slot_t *s, uint8_t i, const uint8_t *r, uint8_t rd)
     s->rssi_d16 = s->rssi_d16 ? s->rssi_d16 - s->rssi_d16 / 16 + rd : (uint32_t)rd * 16;
   }
   s->rssi_t16 = s->rssi_t16 ? s->rssi_t16 - s->rssi_t16 / 16 + r[3] : (uint32_t)r[3] * 16;
-  if (s->have_tel) { s->t_missed += (uint8_t)(r[4] - s->last_missed); s->t_crc += (uint8_t)(r[5] - s->last_crc); }
+  if (s->have_tel) {
+    const uint8_t missed = (uint8_t)(r[4] - s->last_missed), out = missed < s->left_out ? missed : (uint8_t)s->left_out;
+    s->left_out -= out; s->t_missed += (uint8_t)(missed - out); s->t_crc += (uint8_t)(r[5] - s->last_crc);
+  }
   s->last_missed = r[4]; s->last_crc = r[5]; s->have_tel = 1;
   uint8_t dack = (r[2] & DML_F_DSEQ) ? 1 : 0;
   if (s->down_sent) {
@@ -1230,7 +1242,7 @@ static void forget_slot_state(int k)
 static void slot_reset(uint8_t i)
 {
   slot_t *s = &sl[i];
-  s->last_seq = 7; s->dseq = 0; s->down_len = 0; s->have_tel = 0;
+  s->last_seq = 7; s->dseq = 0; s->down_len = 0; s->have_tel = 0; s->left_out = 0;
   s->dup_run = 0; s->skip_until = 0; s->join_ms = ms_ticks;
   dmc_reset(&s->codec);
   s->codec.check = s->check;
@@ -2838,7 +2850,11 @@ void link_poll(void)
     sy_disc_ms = ms_ticks;
     sy_listen(us_now() + sy_discover_us(), 1, sy_mode == SY_FOLLOW);
   }
-  if (ms_ticks - sizing_ms >= 2000) { sizing_ms = ms_ticks; sizing_eval(&sizing); }
+  if (ms_ticks - sizing_ms >= 2000) {
+    sizing_ms = ms_ticks; sizing_eval(&sizing);
+    if (prio_on && sizing.worst >= SIZING_ON_PCT) prio_wait_ms = (ms_ticks + PRIO_WAIT_MS) | 1u;
+    if (prio_wait_ms && (int32_t)(ms_ticks - prio_wait_ms) >= 0) prio_wait_ms = 0;
+  }
   max_resp = (uint8_t)sizing_resp(&sizing, n);   /* sizing.h: the size for this many devices, or large answers while saturated */
   if (lat_level == 1) max_resp = (uint8_t)sizing_base(n);   /* low latency: never the large answers (up to ~2.4 ms more cycle) */
   /* The cycle goes out as one byte of 50 us (POLL p[6], JOIN p[18]): 12.75 ms at most. Nine or ten devices with
@@ -2851,7 +2867,7 @@ void link_poll(void)
   /* Each slot's share of the cycle: what the slowest exchange of the last 32 cycles took plus a guard,
      not the worst case (450 us + 4 us per byte of a full answer, kept as the bound). Answers are
      rarely full, so the cycle is shorter and every device is polled more often. Off: cmd 0x2D 0. */
-  const uint32_t worst = 450u + 4u * max_resp;
+  uint32_t worst = 450u + 4u * max_resp;
   /* A Tracker 1.0's answer sometimes starts late (its nRF51's turnaround varies): with the plain guard ~1.8 % of
      its answers ran past the slot and were lost, on every channel. 100 us more: ~1.2 %, at ~14 % fewer polls. */
   uint32_t guard = SLOT_GUARD_US;
@@ -2889,14 +2905,30 @@ void link_poll(void)
     sy_trim_rr = (uint8_t)((last + 1) % DML_SLOTS);
     plan = keep; sy_trims++;
   }
+  const int each = !sync && !sat && adaptive && ex_budget;
+  /* Controllers in every cycle, the others in every second one, half of them in each: a controller is polled more often
+     and a lost answer is resent sooner. The others have two cycles' data to send: large answers. Not in step or with
+     repeaters in use, where every cycle has to be the same. */
+  const uint32_t all = plan;
+  prio_on = each && n >= PRIO_MIN_N && (plan & controllers) && (plan & ~controllers) && !prio_wait_ms;
+  if (prio_on) {
+    uint32_t half[2] = { 0, 0 };
+    for (int i = 0, k = 0; i < DML_SLOTS; i++) if (((plan & ~controllers) >> i) & 1) half[k++ & 1] |= 1u << i;
+    plan &= ~half[cycle & 1];
+    for (int i = 0; i < DML_SLOTS; i++) sl[i].left_out += (half[cycle & 1] >> i) & 1;
+    if (lat_level != 1) {
+      const uint32_t most = ((PERIOD_MAX_US - 700u) / (uint32_t)popc(plan) - 450u) / 4u;
+      max_resp = (uint8_t)(most < DML_MAXLEN ? most : DML_MAXLEN);
+      worst = 450u + 4u * max_resp;
+    }
+  }
   /* Each slot as long as its own device needs: only a Tracker 1.0's has the extra guard, so with one on, the
      Index family's slots stay short. In step and with repeaters every slot is the same (the shared slot, the
      NEEDs' timing); slot_us is the longest. */
   {
-    const int each = !sync && !sat && adaptive && ex_budget;
     uint32_t longest = 0;
     for (int i = 0; i < DML_SLOTS; i++) {
-      if (!((plan >> i) & 1)) continue;
+      if (!((all >> i) & 1)) continue;
       uint32_t len = slot_us;
       if (each) {
         len = ex_budget + SLOT_GUARD_US + (sl[i].batch ? 0u : SLOW_RADIO_GUARD_US);
@@ -2998,7 +3030,8 @@ void link_poll(void)
   hop_us = period_us;
   if (!sync && !sat && !test_join_always) {
     uint32_t slots = 0;
-    for (int i = 0; i < DML_SLOTS; i++) if ((plan >> i) & 1) slots += slot_len[i];
+    for (int i = 0; i < DML_SLOTS; i++)
+      if ((all >> i) & 1) slots += prio_on && !((controllers >> i) & 1) ? slot_len[i] / 2u : slot_len[i];
     const uint32_t plain = slots + JOIN_TAIL_US < MIN_CYCLE_US ? MIN_CYCLE_US : slots + JOIN_TAIL_US;
     const uint32_t join_len = slots + 700u < MIN_CYCLE_US ? MIN_CYCLE_US : slots + 700u;
     hop_us = plain + (join_len - plain) * plain / 20000u + 25u;   /* a join window every 20 ms; to the nearest 50 us */

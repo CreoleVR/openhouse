@@ -440,11 +440,19 @@ seqs as `[seq][n][bytes]`; the repeater runs it in its main loop (only 0x01 and 
 answers in an SREP record `[0x7E][n+1][seq][reply]`. Used for wireless repeater updates; a repeater also on USB is
 updated over USB.
 
-## The period POLLs say (dongle 0x005E)
+## Controllers first, and the period POLLs say (dongle 0x005E)
 
 * **p[6] / JOIN p[18] say the average cycle.** A device that misses POLLs hops on by it. It was the length of the cycle
   it was sent in (600 us more with a join window), which took the device off the dongle's channel after a few misses in
   a row. In step and with repeaters every cycle has the same length.
+* **Controllers** are in every cycle, the others in every second one. The dongle knows an Index controller by its input
+  (`n` with the 0xA1 record at [13], about once a second at rest) until the slot's device changes; Vive wands and gloves
+  aren't recognized. To a radio a cycle without a POLL is a missed one: the dongle takes those off its count (0x23).
+* Every device is in every cycle with fewer than 4 of them, in step, while a repeater relays, and for 60 s
+  (`PRIO_WAIT_MS`) once one still has frames queued after half of its answers.
+* Modelled with 5 devices, 2 of them controllers, and 2 % loss: controllers 288 -> 381 answers/s, trackers 288 -> 191.
+  With 25 ms bursts of heavy loss, the longest gap in 5 min (median / worst of 12 runs): controllers 396 / 776 ->
+  55 / 74 ms, trackers 403 / 860 -> 86 / 540 ms.
 
 ## Low latency (dongle 0x0051, radios 0x6A000035 / 0x0A000028)
 

@@ -19,7 +19,9 @@
  *  10. A follower that missed a change of period, with the leader back on the old one: which phases its tail
  *      listens find without the retry scan (spare tails, sibling turns, probe turns), also while relaying.
  *  11. In step with more devices than the shared count: no restart storm, every device polled in turn.
- *  12. A device that loses POLLs in a row is heard again within three POLLs of the last one.
+ *  12. A device that loses POLLs in a row is heard again within three POLLs of the last one, controllers first or not.
+ *  13. Controllers, known by their input: in every cycle, the others in every second one; not with 3 devices, and
+ *      not while the others can't send everything.
  *   hop_test            exit status 0 when every check passed */
 #include <stdio.h>
 #include <stdlib.h>
@@ -2001,7 +2003,7 @@ static void test_coast_steady(void)
   air_tracker_poll = NULL;
 }
 
-/* ---- Alone, not in step: devices hopping on the period they were last told (case 12) ---- */
+/* ---- Alone, not in step: devices hopping on the period they were last told (cases 12 and 13) ---- */
 static struct { uint32_t anchor, per; unsigned polls, wrong, away, longest; uint16_t mask; uint8_t tag, have, lose; } hopper[DML_SLOTS];
 static int hopper_poll(uint32_t start, uint8_t ch, const uint8_t *p)
 {
@@ -2028,19 +2030,62 @@ static void hopper_cycles(int n)
 {
   while (n--) { ms_ticks = stub_timer3.CC[0] / 1000u; link_poll(); }
 }
-static void hopper_main(int devices)
+/* Input as read from an Index controller at rest, and a tracker's: the same frame without the 0xA1 record. */
+static void input_frame(int slot, int controller)
+{
+  uint8_t f[21] = { 'n', 0, 0, 0, 0, 0x2E }; f[13] = controller ? 0xA1 : 0;
+  deliver(&sl[slot], f, sizeof f);
+}
+static void hopper_main(int devices, uint16_t ctl)
 {
   repeater_main(0, 0, devices);
-  ghost = 1; sy_off = 1;
+  ghost = 1; sy_off = 1; prio_wait_ms = 0;
   for (int i = 0; i < devices; i++) sl[i].batch = 1;
+  controllers = 0;
+  for (int i = 0; i < devices; i++) input_frame(i, (ctl >> i) & 1);
+  CHECK(controllers == ctl, "controllers known by their input: %02x, not %02x", controllers, ctl);
   memset(hopper, 0, sizeof hopper);
   air_tracker_poll = hopper_poll;
   hopper_cycles(64);                                        /* the slot lengths are measured by then */
   for (int i = 0; i < DML_SLOTS; i++) hopper[i].polls = hopper[i].wrong = hopper[i].longest = 0;
 }
-static void test_hop_through_losses(void)
+static void test_priority(void)
 {
-  hopper_main(5);
+  hopper_main(5, 0x18);
+  hopper_cycles(400);
+  for (int i = 0; i < 5; i++)
+    CHECK(hopper[i].polls == (i >= 3 ? 400u : 200u) && !hopper[i].wrong, "slots 3 and 4 first: slot %d polled %u times in 400 cycles, "
+          "%u on the wrong channel", i, hopper[i].polls, hopper[i].wrong);
+  /* a tracker with frames still queued after most answers: every slot in every cycle, for PRIO_WAIT_MS */
+  sizing.answers[0] = sizing.full[0] = 1000; sizing_ms = ms_ticks - 2000u;
+  hopper_cycles(1);
+  CHECK(!prio_on && prio_wait_ms, "no priority while a device can't send everything");
+  prio_wait_ms = ms_ticks | 1u; sizing_ms = ms_ticks - 2000u; ms_ticks += 2; stub_timer3.CC[0] += 2000u;
+  hopper_cycles(2);
+  CHECK(prio_on, "priority again after the wait");
+
+  hopper_main(3, 0x03);
+  hopper_cycles(400);
+  CHECK(hopper[2].polls == 400, "3 devices: all of them in every cycle (the third %u of 400)", hopper[2].polls);
+  controllers = 0; air_tracker_poll = NULL;
+
+  /* what the dongle knows goes with the device, not the slot */
+  list_reset();
+  uint8_t id[8]; int e[2];
+  for (int i = 0; i < 2; i++) { dev_id((uint8_t)(i + 1), id); e[i] = ent_alloc(0); memcpy(plist.e[e[i]].id, id, 8); plist.e[e[i]].used = 1; }
+  bind(e[0], 2); input_frame(2, 1);
+  CHECK(controllers == 4, "slot 2 holds a controller");
+  bind(e[0], 2);
+  CHECK(controllers == 4, "still, after it rejoined");
+  bind(e[1], 2);
+  CHECK(!controllers, "another device in the slot: not known to be one");
+  input_frame(2, 1); ent_forget(e[1]);
+  CHECK(!controllers, "nor once the slot is free");
+  list_reset();
+}
+static void test_hop_through_losses(uint16_t ctl)
+{
+  hopper_main(5, ctl);
   for (int run = 0; run < 1000; run++) {
     hopper_cycles(40 + run % 7);                            /* the loss starts anywhere between two join windows */
     hopper[run % 5].lose = 12;
@@ -2048,22 +2093,22 @@ static void test_hop_through_losses(void)
   hopper_cycles(40);
   unsigned longest = 0;
   for (int i = 0; i < 5; i++) if (hopper[i].longest > longest) longest = hopper[i].longest;
-  CHECK(longest < 3, "after 12 losses in a row a device missed %u more POLLs, on another channel", longest);
-  printf("  1000 runs of 12 losses: at most %u more POLLs missed after one\n", longest);
-  air_tracker_poll = NULL;
+  CHECK(longest < 3, "controllers %02x: after 12 losses in a row a device missed %u more POLLs, on another channel", ctl, longest);
+  printf("  1000 runs of 12 losses, controllers %02x: at most %u more POLLs missed after one\n", ctl, longest);
+  controllers = 0; air_tracker_poll = NULL;
 }
 
 /* The period POLLs say is the average cycle, within the 50 us steps it is said in. */
 static void test_said_period(void)
 {
-  for (int n = 1; n <= 8; n++) {
-    hopper_main(n); hopper_cycles(200);
+  for (int n = 1; n <= 8; n++) for (int ctl = 0; ctl < 2; ctl++) {
+    hopper_main(n, (uint16_t)ctl); hopper_cycles(200);
     const uint32_t t0 = stub_timer3.CC[0];
     hopper_cycles(500);
     const int real = (int)((stub_timer3.CC[0] - t0) / 500u), said = (int)hopper[0].per;
-    CHECK(abs(said - real) < 50, "%d devices: POLLs say %d us, the average cycle is %d us", n, said, real);
+    CHECK(abs(said - real) < 50, "%d devices, %d controllers: POLLs say %d us, the average cycle is %d us", n, ctl, said, real);
   }
-  air_tracker_poll = NULL;
+  controllers = 0; air_tracker_poll = NULL;
 }
 
 static uint32_t timed_join_launch;
@@ -2464,7 +2509,9 @@ int main(int argc, char **argv)
   test_coast_lost_resp();
   test_coast_steady();
   test_said_period();
-  test_hop_through_losses();
+  test_priority();
+  test_hop_through_losses(0);
+  test_hop_through_losses(0x03);
   radio_step = NULL; run_radio_clock = 0;
   test_current_join_lag();
   run_radio_clock = 1; test_sync_storm(0); run_radio_clock = 0; radio_step = NULL;
